@@ -1,9 +1,10 @@
-"""Train and evaluate a price model.
+"""Train and evaluate a price model on Kaggle player features.
 
 Run:  .venv/bin/python src/train.py data/raw_futbin.jsonl
 
-Reports out-of-fold error for a baseline (rating only) vs. the full feature set, so you can
-see how much the small attributes (skill moves, weak foot, body, height ...) actually add.
+Attributes come from the Kaggle ratings (kaggle_features), prices from scraped Futbin rows.
+Rows are linked with price_join, so only exact base ("Normal") cards that match their Kaggle
+player are used. Reports out-of-fold error for a rating-only baseline vs. richer feature sets.
 """
 import sys
 import numpy as np
@@ -12,16 +13,11 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import KFold, cross_val_predict
 from sklearn.inspection import permutation_importance
 
-from features import load_raw, build
+from kaggle_players import load_players
+from kaggle_features import build_features, prep, CAT
+from price_join import link
 
-CAT = ["body_type", "accel_type", "pos", "pos_family", "version", "club", "nation", "league"]
-
-
-def prep(X):
-    X = X.copy()
-    for c in CAT:
-        X[c] = X[c].astype("category")
-    return X
+IDS = ["club", "nationality", "league"]  # who the player plays for; skipped in "attributes only"
 
 
 def model():
@@ -36,31 +32,46 @@ def report(name, y, pred, price):
           f"median %err={np.median(err)*100:5.1f}  within 20%={np.mean(err < .2)*100:4.1f}%")
 
 
+def load_labelled(path):
+    """Kaggle features for every safely linked price row, with y = log(price)."""
+    kg = load_players()
+    fb = pd.read_json(path, lines=True, dtype={"fb_id": str})
+    fb = fb.sort_values("scraped_at").drop_duplicates("fb_id", keep="last")
+    j = link(fb, kg)
+    print("join:", j["status"].value_counts().to_dict())
+    j = j[j["status"] == "linked"].merge(fb[["fb_id", "pc_price"]], on="fb_id")
+    j = j[j["pc_price"] >= 1000]
+    X = build_features(kg).loc[j["player_id"]].copy()
+    X["name"] = kg.set_index("player_id").loc[j["player_id"], "name"].values
+    X["price"] = j["pc_price"].astype(float).values
+    X["y"] = np.log(X["price"])
+    return X
+
+
 def main(path):
-    df = build(load_raw(path))
-    df = df[df["price"] >= 1000].reset_index(drop=True)
+    df = load_labelled(path)
     y, price = df["y"].values, df["price"].values
-    drop = ["y", "price", "name", "female"]
-    full = prep(df.drop(columns=drop))
+    full = prep(df.drop(columns=["y", "price", "name"]))
     kf = KFold(5, shuffle=True, random_state=0)
     print(f"{len(df)} cards, price {price.min():,.0f}..{price.max():,.0f}")
 
-    report("rating only (baseline)", y,
-           cross_val_predict(model(), df[["rating"]], y, cv=kf), price)
-    report("rating + item_score", y,
-           cross_val_predict(model(), df[["rating", "item_score"]], y, cv=kf), price)
-    no_ids = full.drop(columns=["club", "nation", "league", "pop", "igs"])
-    report("attributes only", y, cross_val_predict(model(), no_ids, y, cv=kf), price)
+    report("rating only (baseline)", y, cross_val_predict(model(), df[["rating"]], y, cv=kf), price)
+    attrs = full.drop(columns=IDS)
+    report("attributes only", y, cross_val_predict(model(), attrs, y, cv=kf), price)
     oof = cross_val_predict(model(), full, y, cv=kf)
     report("all features", y, oof, price)
 
+    top = df["price"] >= 50_000  # trees flatten at the top, so look at expensive cards alone
+    if top.sum() >= 20:
+        report(f"all features, {top.sum()} cards 50k+", y[top], oof[top], price[top])
+
     m = model().fit(full, y)
     imp = permutation_importance(m, full, y, n_repeats=5, random_state=0)
-    top = pd.Series(imp.importances_mean, index=full.columns).sort_values(ascending=False)
-    print("\npermutation importance (drop in R^2):\n", top.round(3).to_string())
+    ranked = pd.Series(imp.importances_mean, index=full.columns).sort_values(ascending=False)
+    print("\npermutation importance (drop in R^2), top 15:\n", ranked.head(15).round(3).to_string())
 
     df["pred"] = np.exp(oof).round(-2)
-    df["resid"] = oof - y  # negative => model thinks the card is overpriced vs. its stats
+    df["resid"] = oof - y  # positive => model thinks the card is worth more than its price
     cols = ["name", "rating", "price", "pred"]
     print("\nmost UNDERvalued by the model (price well below prediction):")
     print(df.sort_values("resid", ascending=False)[cols].head(10).to_string(index=False))
