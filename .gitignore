@@ -24,3 +24,6 @@ credentials*
 # datasets and archives
 *.zip
 *.csv
+
+# Playwright MCP browser logs
+.playwright-mcp/
