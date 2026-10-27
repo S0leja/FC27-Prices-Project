@@ -7,7 +7,9 @@ Attributes come from the Kaggle ratings (kaggle_features), prices from the Futbi
 several fold splits because there are only a few hundred cards.
 
 Popularity (`pop`, Futbin votes from the 2026-10-20 list snapshot) is the strongest extra signal, but it
-reflects demand and is partly caused by price, so results are reported with and without it.
+reflects demand and is partly caused by price, so results are reported with and without it. Futbin role
+features (futbin_features: role rating and rank among all players at that role) come from stats, not price,
+and take most of the gain without popularity; they need data/futbin_details.jsonl.
 """
 import json
 
@@ -17,6 +19,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.inspection import permutation_importance
 from sklearn.model_selection import KFold
 
+from futbin_features import role_features
 from kaggle_features import CAT, build_features, prep
 from kaggle_players import load_players
 from price_dataset import card_summary, load_points
@@ -50,6 +53,13 @@ def report(name, y, pred, price):
     err = np.abs(np.exp(pred) - price) / price
     print(f"{name:34s} MAE(log)={np.mean(np.abs(pred - y)):.3f}  "
           f"median %err={np.median(err)*100:5.1f}  within 20%={np.mean(err < .2)*100:4.1f}%")
+
+
+def by_bucket(y, price, oof, label):
+    for lo, hi, name in [(0, 3_000, "< 3K"), (3_000, 20_000, "3K-20K"), (20_000, 1e9, "20K+")]:
+        m = (price >= lo) & (price < hi)
+        if m.sum() >= 10:
+            report(f"  {label}, {name} ({m.sum()} cards)", y[m], oof[m], price[m])
 
 
 def load_labelled():
@@ -86,13 +96,22 @@ def main():
     attrs = full.drop(columns=IDS)
     report("attributes only (no club/league)", y, oof_predict(attrs, y), price)
     report("all features", y, oof_predict(full, y), price)
-    best = attrs.assign(pop=load_popularity(df.index).values)
-    oof = oof_predict(best, y)
-    report("attributes + popularity", y, oof, price)
-    for lo, hi, label in [(0, 3_000, "< 3K"), (3_000, 20_000, "3K-20K"), (20_000, 1e9, "20K+")]:
-        m = (price >= lo) & (price < hi)
-        if m.sum() >= 10:
-            report(f"  + popularity, {label} ({m.sum()} cards)", y[m], oof[m], price[m])
+    pop = load_popularity(df.index).values
+    oof_pop = oof_predict(attrs.assign(pop=pop), y)
+    report("attributes + popularity", y, oof_pop, price)
+    best, oof = attrs.assign(pop=pop), oof_pop
+    try:
+        with_roles = attrs.join(role_features(df.index, rating=df["rating"]))
+    except FileNotFoundError as e:
+        print(f"(skipping Futbin role features: {e.filename} not found)")
+    else:
+        oof_roles = oof_predict(with_roles, y)
+        report("attributes + Futbin roles (no pop)", y, oof_roles, price)
+        best = with_roles.assign(pop=pop)
+        oof = oof_predict(best, y)
+        report("attributes + roles + popularity", y, oof, price)
+        by_bucket(y, price, oof_roles, "+ roles (no pop)")
+    by_bucket(y, price, oof, "best model")
 
     imp = permutation_importance(model().fit(best, y), best, y, n_repeats=5, random_state=0)
     ranked = pd.Series(imp.importances_mean, index=best.columns).sort_values(ascending=False)
