@@ -5,7 +5,12 @@ Run:  PYTHONPATH=src .venv/bin/python src/train.py
 Attributes come from the Kaggle ratings (kaggle_features), prices from the Futbin history
 (price_dataset.card_summary). Reports out-of-fold error against simple baselines, repeated over
 several fold splits because there are only a few hundred cards.
+
+Popularity (`pop`, Futbin votes from the 2026-10-20 list snapshot) is the strongest extra signal, but it
+reflects demand and is partly caused by price, so results are reported with and without it.
 """
+import json
+
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -19,6 +24,8 @@ from price_dataset import card_summary, load_points
 IDS = ["club", "nationality", "league"]  # who the player plays for; skipped in "attributes only"
 SMALL = ["rating", "skill_moves", "weak_foot", "female", "sm_wf_44", "sm_wf_55", "age"]
 SEEDS = (0, 1, 2)
+RAW = "data/raw_futbin.jsonl"
+HISTORY = "data/price_history.jsonl"
 
 
 def model():
@@ -56,6 +63,17 @@ def load_labelled():
     return X
 
 
+def load_popularity(player_ids, raw=RAW, history=HISTORY):
+    """Futbin `pop` per player_id, joined through the fb_id stored with each price history row."""
+    fb = {}
+    for line in open(history):
+        r = json.loads(line)
+        fb[str(r["player_id"])] = str(r["fb_id"])
+    snap = pd.read_json(raw, lines=True, dtype={"fb_id": str}).sort_values("scraped_at")
+    pop = snap.drop_duplicates("fb_id", keep="last").set_index("fb_id")["pop"]
+    return pd.Series([pop.get(fb.get(p), np.nan) for p in player_ids], index=player_ids, name="pop")
+
+
 def main():
     df = load_labelled()
     y, price = df["y"].values, df["price"].values
@@ -65,16 +83,19 @@ def main():
     report("predict the median of all cards", y, np.full(len(y), np.median(y)), price)
     report("rating only (baseline)", y, oof_predict(df[["rating"]], y), price)
     report("rating + skill/weak foot/age/sex", y, oof_predict(df[SMALL], y), price)
-    report("attributes only (no club/league)", y, oof_predict(full.drop(columns=IDS), y), price)
-    oof = oof_predict(full, y)
-    report("all features", y, oof, price)
+    attrs = full.drop(columns=IDS)
+    report("attributes only (no club/league)", y, oof_predict(attrs, y), price)
+    report("all features", y, oof_predict(full, y), price)
+    best = attrs.assign(pop=load_popularity(df.index).values)
+    oof = oof_predict(best, y)
+    report("attributes + popularity", y, oof, price)
     for lo, hi, label in [(0, 3_000, "< 3K"), (3_000, 20_000, "3K-20K"), (20_000, 1e9, "20K+")]:
         m = (price >= lo) & (price < hi)
         if m.sum() >= 10:
-            report(f"  all features, {label} ({m.sum()} cards)", y[m], oof[m], price[m])
+            report(f"  + popularity, {label} ({m.sum()} cards)", y[m], oof[m], price[m])
 
-    imp = permutation_importance(model().fit(full, y), full, y, n_repeats=5, random_state=0)
-    ranked = pd.Series(imp.importances_mean, index=full.columns).sort_values(ascending=False)
+    imp = permutation_importance(model().fit(best, y), best, y, n_repeats=5, random_state=0)
+    ranked = pd.Series(imp.importances_mean, index=best.columns).sort_values(ascending=False)
     print("\npermutation importance (drop in R^2), top 12:\n", ranked.head(12).round(3).to_string())
 
     df["pred"] = np.exp(oof).round(-2)
