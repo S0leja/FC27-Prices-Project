@@ -5,6 +5,7 @@ Run:  PYTHONPATH=src .venv/bin/python src/portable.py select-launch  # settings 
       PYTHONPATH=src .venv/bin/python src/portable.py test           # score the 86 locked TEST cards (logged; do this rarely)
       PYTHONPATH=src .venv/bin/python src/portable.py card "Name"    # one player: predictions, ranges, actuals, train or test
       PYTHONPATH=src .venv/bin/python src/portable.py export         # every card -> data/models/cards_v3.csv (for the dashboard)
+      PYTHONPATH=src .venv/bin/python src/portable.py value [--top 15]  # under/overvalued list, every card scored by a model that never saw it
       PYTHONPATH=src .venv/bin/python src/portable.py predict [--players data/kaggle/players.csv] [--out preds.csv]
 
 Three things are predicted for each card, from stats and Futbin role rating/rank (never popularity):
@@ -332,6 +333,40 @@ def cmd_card(a):
         print(f"  rise/drop from launch: predicted {r['drop_pred_pct']:+.0f}% (range {r['drop_low_pct']:+.0f}% to {r['drop_high_pct']:+.0f}%)   actual {r['drop_actual_pct']:+.0f}%")
 
 
+def cmd_value(a):
+    """Under/overvalued list on the settled price. Every card is scored by a model that never saw it: train cards by
+    5-fold CV inside the train cards (frozen settings, seeds averaged), test cards by the frozen model. A gap counts
+    only when the real price is outside the card's 80% range."""
+    cards, _S, R = frames()
+    b = joblib.load(MODEL)
+    tr, te = split_ids(cards)
+    m = b["price"]["last14"]["roles"]
+    Xc = cast(R.loc[tr], m["cols"], m["cats"])
+    pred = pd.Series(np.nan, index=cards.index)
+    pred[tr] = oof_price(Xc, cards.loc[tr, "rating"].values, np.log(cards.loc[tr, "last14"].values), b["cfg"]["last14"]).mean(0)
+    pred[te] = predict_price(m, R.loc[te], cards.loc[te, "rating"].values)[0]
+    pred = np.maximum(pred, np.log(FLOOR))
+    band = np.digitize(pred.values, EDGES)
+    q = np.array(m["q80"])[band]
+    out = cards[["name", "rating", "pos", "pac", "wf", "best_role", "role1_rank"]].rename(columns={"role1_rank": "role_rank"})
+    out["split"] = ["test" if i in set(te) else "train" for i in out.index]
+    out["settled_actual"], out["stats_price"] = cards["last14"], np.exp(pred)
+    out["range_low"], out["range_high"] = np.maximum(np.exp(pred - q), FLOOR), np.exp(pred + q)
+    out["gap_pct"] = (out["settled_actual"] / out["stats_price"] - 1) * 100
+    out["confidence"] = np.where(band == 2, "low", np.where(band == 1, "medium", "high"))
+    at_floor = out["settled_actual"] <= FLOOR * 1.1
+    out["verdict"] = np.select([out["settled_actual"] < out["range_low"], out["settled_actual"] > out["range_high"]], ["undervalued", "overvalued"], "fair")
+    out.loc[at_floor & (out["verdict"] == "undervalued"), "verdict"] = "fair"  # cannot trade below the floor
+    path = a.out or "data/models/value_v3.csv"
+    out.sort_values("gap_pct").round(1).to_csv(path)
+    cols = ["name", "rating", "pos", "pac", "wf", "role_rank", "settled_actual", "stats_price", "gap_pct", "confidence", "split"]
+    for v, asc in (("undervalued", True), ("overvalued", False)):
+        sel = out[out["verdict"] == v].sort_values("gap_pct", ascending=asc)
+        print(f"\n{v}: {len(sel)} cards ({(sel.confidence == 'low').sum()} low confidence); top {a.top}:")
+        print(sel.head(a.top)[cols].round(0).to_string())
+    print(f"\n{len(out)} cards; verdicts {out['verdict'].value_counts().to_dict()}; median out-of-fold error {np.median(np.abs(out.settled_actual / out.stats_price - 1)) * 100:.1f}% -> {path}")
+
+
 def cmd_predict(a):
     b = joblib.load(MODEL)
     pl = load_players(a.players)
@@ -354,9 +389,9 @@ def cmd_predict(a):
 if __name__ == "__main__":
     warnings.filterwarnings("ignore")
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["select-launch", "train", "test", "card", "export", "predict"])
+    p.add_argument("cmd", choices=["select-launch", "train", "test", "card", "export", "predict", "value"])
     p.add_argument("name", nargs="?")
     p.add_argument("--players", default="data/kaggle/players.csv"); p.add_argument("--out")
-    p.add_argument("--min-rating", type=int, default=82)
+    p.add_argument("--min-rating", type=int, default=82); p.add_argument("--top", type=int, default=15)
     a = p.parse_args()
-    {"select-launch": cmd_select_launch, "train": cmd_train, "test": cmd_test, "card": cmd_card, "export": cmd_export, "predict": cmd_predict}[a.cmd](a)
+    {"select-launch": cmd_select_launch, "train": cmd_train, "test": cmd_test, "card": cmd_card, "export": cmd_export, "predict": cmd_predict, "value": cmd_value}[a.cmd](a)
