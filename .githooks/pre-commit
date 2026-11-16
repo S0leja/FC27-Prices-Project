@@ -1,0 +1,3 @@
+#!/bin/sh
+# Runs the secret check on staged files before every commit. Enabled with: git config core.hooksPath .githooks
+exec python3 scripts/check_secrets.py
