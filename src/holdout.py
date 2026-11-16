@@ -21,11 +21,23 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import KFold, train_test_split
 
 import final_dataset as fd
-from train_final import load
+from kaggle_features import build_features, prep
+from kaggle_players import load_players
+from train import IDS
 
 DIR, SPLIT, CHOICE, LOG = "data/splits/", "data/splits/holdout_v1.json", "data/splits/selected_v1.json", "data/splits/test_log.jsonl"
 TARGET, SEED = "last14", 20261116
 BANDS = [0, 1000, 3000, 20000, 1e12]
+
+
+def load():
+    """Linked cards with their targets, and the Kaggle attributes for each (indexed by fb_id)."""
+    cards = fd.load_cards().join(fd.targets(fd.daily_matrix()))
+    cards = cards[cards["player_id"].notna()].copy()
+    cards["player_id"] = cards["player_id"].astype(str)
+    attrs = prep(build_features(load_players()).loc[cards["player_id"]].reset_index(drop=True)).drop(columns=IDS)
+    attrs.index = cards.index
+    return cards, attrs
 
 
 def data():
