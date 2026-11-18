@@ -66,6 +66,13 @@ def main():
             for t in pt.TARGETS:
                 for w in ("roles", "stats"):
                     assert b["price"][t][w]["nested_cover"] >= 0.8 or b["price"][t][w]["level"] == pt.LEVELS[-1]
+            cards, _S, R = pt.frames()
+            i = sorted(tr & set(cards.index))[0]
+            drv, P, _w, typical = pt.drivers(b, R, cards, i)
+            assert [g for g, _ in sorted(drv)] == sorted(pt.GROUPS) and typical >= pt.FLOOR and len(P) >= 8 and not set(P.index) & te, "drivers compare with train peers only"
+            v = pt.value_table()
+            assert len(v) == len(cards) and set(v["verdict"]) <= {"fair", "undervalued", "overvalued"}
+            assert not ((v["verdict"] == "undervalued") & (v["settled_actual"] <= pt.FLOOR * 1.1)).any(), "a card at the floor cannot be undervalued"
             print(f"real checks passed: split 342/86, model trained on train cards only, levels "
                   f"{ {t: b['price'][t]['roles']['level'] for t in pt.TARGETS} }")
         else:
