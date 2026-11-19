@@ -1,10 +1,10 @@
 """The working model, on the one dataset we have (2026-11-10 pull), with a locked train/test split.
 
 Run:  PYTHONPATH=src .venv/bin/python src/portable.py select-launch  # settings for the launch model, train cards only
-      PYTHONPATH=src .venv/bin/python src/portable.py train          # fit on the 342 TRAIN cards -> data/models/price_v3.joblib
+      PYTHONPATH=src .venv/bin/python src/portable.py train          # fit on the 342 TRAIN cards -> data/models/price_v4.joblib
       PYTHONPATH=src .venv/bin/python src/portable.py test           # score the 86 locked TEST cards (logged; do this rarely)
       PYTHONPATH=src .venv/bin/python src/portable.py card "Name"    # one player: predictions, ranges, actuals, train or test
-      PYTHONPATH=src .venv/bin/python src/portable.py export         # every card -> data/models/cards_v3.csv (for the dashboard)
+      PYTHONPATH=src .venv/bin/python src/portable.py export         # every card -> data/models/cards_v4.csv (for the dashboard)
       PYTHONPATH=src .venv/bin/python src/portable.py report "Name"  # one card: prices, rise/drop, value verdict, what moves its price
       PYTHONPATH=src .venv/bin/python src/portable.py value [--top 15]  # under/overvalued list, every card scored by a model that never saw it
       PYTHONPATH=src .venv/bin/python src/portable.py predict [--players data/kaggle/players.csv] [--out preds.csv]
@@ -44,8 +44,12 @@ from kaggle_features import build_features
 from kaggle_players import load_players
 from train import IDS
 
-MODEL, CARDS_OUT, TEST_OUT = "data/models/price_v3.joblib", "data/models/cards_v3.csv", "data/models/test_v3.json"
-VALUE_OUT = "data/models/value_v3.csv"
+MODEL, CARDS_OUT, TEST_OUT = "data/models/price_v4.joblib", "data/models/cards_v4.csv", "data/models/test_v4.json"
+VALUE_OUT = "data/models/value_v4.csv"
+# v4: the settled model fits absolute error (aims at the median price, the reported metric). Chosen by train-only CV:
+# fresh fold seeds 10-14 gave median error -1.8 points (95% CI -2.8 to -1.1), within 20% +4.0 (+1.2 to +7.0).
+# Launch showed no gain and keeps squared error; the rise/drop model is unchanged.
+LOSS = {"last14": "absolute_error"}
 SELECT_START = "data/splits/selected_start_v1.json"
 TARGETS = {"start": "launch", "last14": "settled"}
 EDGES = [np.log(3000), np.log(20000)]  # predicted-price bands for ranges and confidence
@@ -74,7 +78,7 @@ def fit_ladder(rating, y):
 def gbr(cfg):
     return HistGradientBoostingRegressor(max_iter=cfg["iters"], learning_rate=cfg["lr"], max_leaf_nodes=cfg["leaves"],
                                          min_samples_leaf=cfg["min_leaf"], l2_regularization=1.0,
-                                         categorical_features="from_dtype", random_state=0)
+                                         categorical_features="from_dtype", random_state=0, loss=cfg.get("loss", "squared_error"))
 
 
 def conformal(abs_err, level):
@@ -118,7 +122,10 @@ def split_ids(cards):
 
 def cfg_for(target):
     path = SELECT_START if target == "start" and os.path.exists(SELECT_START) else CHOICE
-    return {k: v for k, v in json.load(open(path))["selected"].items() if k in ("leaves", "min_leaf", "lr", "iters")}
+    cfg = {k: v for k, v in json.load(open(path))["selected"].items() if k in ("leaves", "min_leaf", "lr", "iters")}
+    if target in LOSS:
+        cfg["loss"] = LOSS[target]
+    return cfg
 
 
 def oof_price(Xc, rating, y, cfg, seeds=SEEDS):
@@ -241,7 +248,7 @@ def cmd_train(_):
             m = b["price"][t][w]
             print(f"{TARGETS[t]:8s} {w:5s} cfg {b['cfg'][t]}: CV MAE(log) {m['cv_mae_log']:.3f}; nested coverage at 80% {m['nested_cover_at_80']:.0%} -> "
                   f"level {m['level']} gives {m['nested_cover']:.0%}; half-widths {[round(x, 2) for x in m['q80']]}")
-    b["drop"] = fit_drop(R.loc[tr], np.log(cards.loc[tr, "start"].values), np.log(cards.loc[tr, "last14"].values / cards.loc[tr, "start"].values), b["cfg"]["last14"])
+    b["drop"] = fit_drop(R.loc[tr], np.log(cards.loc[tr, "start"].values), np.log(cards.loc[tr, "last14"].values / cards.loc[tr, "start"].values), {k: v for k, v in b["cfg"]["last14"].items() if k != "loss"})
     print(f"rise/drop CV MAE(log) {b['drop']['cv_mae_log']:.3f}, range half-width {b['drop']['q80']:.2f}")
     os.makedirs(os.path.dirname(MODEL), exist_ok=True)
     joblib.dump(b, MODEL)
@@ -293,7 +300,7 @@ def cmd_test(_):
         print(f"{which:5s} rise/drop: MAE(log) {r['mae_log']} vs constant {r['mae_log_constant']}; AUC fell>20% {r['auc_fell20']}, rose>20% {r['auc_rose20']}; "
               f"direction right {r['direction_acc']}%" + (f"; range covers {r['range_coverage']}%" if "range_coverage" in r else ""))
     with open(LOG, "a") as f:
-        f.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "what": "portable v3 test (final)", "results": res}) + "\n")
+        f.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "what": "portable v4 test (settled model fits absolute error)", "results": res}) + "\n")
     looks = sum(1 for _ in open(LOG))
     json.dump({"tested_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "cfg": b["cfg"], "n_train": b["n_train"],
                "levels": {t: {w: b["price"][t][w]["level"] for w in ("roles", "stats")} for t in TARGETS}, "results": res, "test_looks": looks}, open(TEST_OUT, "w"))
