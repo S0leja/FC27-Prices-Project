@@ -36,6 +36,7 @@ function predictCard(M, card) {
   const [rlo, rhi] = M.rating_range;
   if (row.rating < rlo || row.rating > rhi) out.warnings.push(`Rating ${row.rating} is outside the ${rlo}-${rhi} the model was trained on: treat the price as a rough guess.`);
   for (const c of M.variants[variant]) {
+    if (c === "rating") continue;  // already warned above
     const r = M.input_range[c];
     if (r && has(c) && (row[c] < r[0] || row[c] > r[1])) out.warnings.push(`${c} ${row[c]} is outside the training range ${r[0]}-${r[1]}.`);
   }
@@ -48,6 +49,7 @@ function predictCard(M, card) {
     out[name] = {price: Math.max(Math.exp(p), M.floor), low: Math.exp(Math.max(p - q, floor)), high: Math.exp(p + q),
                  confidence: ["high", "medium", "low"][band]};
   }
+  for (const name of ["launch", "settled"]) if (out[name].price > 15e6) out.warnings.push(`The ${name} prediction is above 15M, the highest price the transfer market allows: the model is outside anything it has seen.`);
   return out;
 }
 
