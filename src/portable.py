@@ -383,18 +383,23 @@ def cmd_value(a):
     print(f"\n{len(out)} cards; verdicts {out['verdict'].value_counts().to_dict()}; median out-of-fold error {np.median(np.abs(out.settled_actual / out.stats_price - 1)) * 100:.1f}% -> {path}")
 
 
+PS_COLS = ["n_playstyles", "n_plus"] + [f"ps_{p}" for p in (
+    "acrobatic", "aerial_fortress", "anticipate", "block", "bruiser", "chip_shot", "cross_claimer", "dead_ball", "deflector",
+    "enforcer", "far_reach", "far_throw", "finesse_shot", "first_touch", "footwork", "gamechanger", "incisive_pass", "intercept",
+    "inventive", "jockey", "long_ball_pass", "long_throw", "low_driven_shot", "pinged_pass", "power_shot", "precision_header",
+    "press_proven", "quick_step", "rapid", "relentless", "rush_out", "slide_tackle", "technical", "tiki_taka", "trickster", "whipped_pass")]
 GROUPS = {
-    "pace and burst": ["pace", "movement_acceleration", "movement_sprint_speed", "movement_agility", "movement_balance", "ps_rapid", "ps_quick_step"],
+    "pace and burst": ["pace", "movement_acceleration", "movement_sprint_speed", "movement_agility", "movement_balance"],
     "weak foot and skill moves": ["weak_foot", "skill_moves", "sm_wf_55", "sm_wf_44"],
     "best-role rating and rank": ["fbr", "fbr_gap", "lrank_best", "lrank_min", "top10_roles", "top50_roles", "role_plus"],
     "shooting": ["shooting", "attacking_finishing", "attacking_volleys", "power_shot_power", "power_long_shots", "mentality_positioning",
-                 "mentality_penalties", "ps_finesse_shot", "ps_power_shot", "ps_low_driven_shot", "ps_chip_shot", "ps_acrobatic"],
+                 "mentality_penalties"],
     "dribbling and passing": ["dribbling", "passing", "skill_dribbling", "skill_ball_control", "skill_curve", "skill_fk_accuracy", "skill_long_passing",
-                              "attacking_short_passing", "attacking_crossing", "mentality_vision", "mentality_composure", "movement_reactions",
-                              "ps_technical", "ps_first_touch", "ps_trickster", "ps_incisive_pass", "ps_tiki_taka", "ps_pinged_pass", "ps_inventive"],
+                              "attacking_short_passing", "attacking_crossing", "mentality_vision", "mentality_composure", "movement_reactions"],
     "defending and physical": ["defending", "physicality", "defending_awareness", "defending_standing_tackle", "defending_sliding_tackle",
                                "mentality_interceptions", "mentality_aggression", "power_strength", "power_jumping", "power_stamina",
-                               "attacking_heading_accuracy", "ps_intercept", "ps_jockey", "ps_bruiser", "ps_anticipate", "ps_block"],
+                               "attacking_heading_accuracy"],
+    "playstyles": [c for c in PS_COLS],
 }
 KEY_STATS = [("pace", "pace"), ("acceleration", "movement_acceleration"), ("agility", "movement_agility"), ("weak foot", "weak_foot"),
              ("skill moves", "skill_moves"), ("best-role rating", "fbr"), ("best rank at any role", "lrank_best")]
@@ -424,11 +429,13 @@ def drivers(b, R, cards, fb_id):
     for g, cols in GROUPS.items():
         x2 = x.copy()
         for c in cols:
-            x2[c] = P[c].median()
+            if c in x2:
+                x2[c] = P[c].median()
         res.append((g, (np.exp(base - predict_price(m, x2, rating)[0][0]) - 1) * 100))
     x2 = x.copy()
     for c in sum(GROUPS.values(), []):
-        x2[c] = P[c].median()
+        if c in x2:
+            x2[c] = P[c].median()
     typical = float(np.exp(predict_price(m, x2, rating)[0][0]))
     return sorted(res, key=lambda t: -abs(t[1])), P, w, typical
 
@@ -444,12 +451,15 @@ def cmd_report(a):
     cards, _S, R = frames()
     b = joblib.load(MODEL)
     val = cached_value()
+    pl = load_players().assign(player_id=lambda d: d.player_id.astype(str)).drop_duplicates("player_id").set_index("player_id")["playstyles"]
     for i, r in hit.iterrows():
         v = val.loc[str(i)]
         split = "TEST card (model never trained on it)" if r["split"] == "test" else "train card (model has seen its prices)"
         print(f"\n=== {r['name']}  {r['rating']} {r['pos']}  [{split}] ===")
         print(f"Pace {r['pac']}, shooting {r['sho']}, passing {r['pas']}, dribbling {r['dri']}, defending {r['def']}, physical {r['phy']}; "
               f"skill moves {r['sm']}, weak foot {r['wf']}; best role {r['best_role']} (rank {'-' if pd.isna(r['role_rank']) else int(r['role_rank'])})")
+        ps = str(pl.get(str(cards.loc[i, "player_id"]), "") or "").strip()
+        print(f"PlayStyles: {ps or 'none'}")
         print("\nPrices (PC coins)")
         for name, label in (("launch", "Launch (first 3 days)"), ("settled", "Settled (last 14 days)")):
             shown = f"{r[name + '_shown']:,.0f} ({r[name + '_shown_low']:,.0f} to {r[name + '_shown_high']:,.0f})"
