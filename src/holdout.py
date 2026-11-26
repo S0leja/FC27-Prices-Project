@@ -106,4 +106,7 @@ def test():
 
 if __name__ == "__main__":
     warnings.filterwarnings("ignore")
-    {"split": split, "select": select, "test": test}[sys.argv[1] if len(sys.argv) > 1 else ""]()
+    cmds = {"split": split, "select": select, "test": test}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        sys.exit("usage: holdout.py split|select|test")
+    cmds[sys.argv[1]]()
