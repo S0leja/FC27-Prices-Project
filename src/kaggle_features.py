@@ -7,7 +7,7 @@ import pandas as pd
 
 from kaggle_players import FACETS, DETAIL, GK, POS_FAMILY
 
-# ASSUMPTION: hand-picked weights for "how good is this player at his job". Not fitted to
+# ASSUMPTION: hand-picked weights for "how good is this player in their position". Not fitted to
 # prices; check them against real prices once we have a price source.
 FIT = {
     "ATT": {"attacking_finishing": 3, "movement_sprint_speed": 2, "movement_acceleration": 2,
@@ -44,7 +44,7 @@ def build_features(df):
 
     for c in FACETS + DETAIL + GK:
         out[c] = df[c].values
-    out["rating_gap"] = out["rating"] - out[FACETS].mean(axis=1)  # >0: rated above his stat line
+    out["rating_gap"] = out["rating"] - out[FACETS].mean(axis=1)  # >0: rated above their stat line
 
     out["pos"] = df["position"].values
     out["pos_family"] = df["position"].map(POS_FAMILY).fillna("OTHER").values

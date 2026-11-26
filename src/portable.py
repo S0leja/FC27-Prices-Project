@@ -1,10 +1,12 @@
 """The working model, on the one dataset we have (2026-11-10 pull), with a locked train/test split.
 
 Run:  PYTHONPATH=src .venv/bin/python src/portable.py select-launch  # settings for the launch model, train cards only
-      PYTHONPATH=src .venv/bin/python src/portable.py train          # fit on the 342 TRAIN cards -> data/models/price_v3.joblib
+      PYTHONPATH=src .venv/bin/python src/portable.py train          # fit on the 342 TRAIN cards -> data/models/price_v4.joblib
       PYTHONPATH=src .venv/bin/python src/portable.py test           # score the 86 locked TEST cards (logged; do this rarely)
       PYTHONPATH=src .venv/bin/python src/portable.py card "Name"    # one player: predictions, ranges, actuals, train or test
-      PYTHONPATH=src .venv/bin/python src/portable.py export         # every card -> data/models/cards_v3.csv (for the dashboard)
+      PYTHONPATH=src .venv/bin/python src/portable.py export         # every card -> data/models/cards_v4.csv (for the dashboard)
+      PYTHONPATH=src .venv/bin/python src/portable.py report "Name"  # one card: prices, rise/drop, value verdict, what moves its price
+      PYTHONPATH=src .venv/bin/python src/portable.py value [--top 15]  # under/overvalued list, every card scored by a model that never saw it
       PYTHONPATH=src .venv/bin/python src/portable.py predict [--players data/kaggle/players.csv] [--out preds.csv]
 
 Three things are predicted for each card, from stats and Futbin role rating/rank (never popularity):
@@ -42,7 +44,12 @@ from kaggle_features import build_features
 from kaggle_players import load_players
 from train import IDS
 
-MODEL, CARDS_OUT, TEST_OUT = "data/models/price_v3.joblib", "data/models/cards_v3.csv", "data/models/test_v3.json"
+MODEL, CARDS_OUT, TEST_OUT = "data/models/price_v4.joblib", "data/models/cards_v4.csv", "data/models/test_v4.json"
+VALUE_OUT = "data/models/value_v4.csv"
+# v4: the settled model fits absolute error (aims at the median price, the reported metric). Chosen by train-only CV:
+# fresh fold seeds 10-14 gave median error -1.8 points (95% CI -2.8 to -1.1), within 20% +4.0 (+1.2 to +7.0).
+# Launch showed no gain and keeps squared error; the rise/drop model is unchanged.
+LOSS = {"last14": "absolute_error"}
 SELECT_START = "data/splits/selected_start_v1.json"
 TARGETS = {"start": "launch", "last14": "settled"}
 EDGES = [np.log(3000), np.log(20000)]  # predicted-price bands for ranges and confidence
@@ -71,7 +78,7 @@ def fit_ladder(rating, y):
 def gbr(cfg):
     return HistGradientBoostingRegressor(max_iter=cfg["iters"], learning_rate=cfg["lr"], max_leaf_nodes=cfg["leaves"],
                                          min_samples_leaf=cfg["min_leaf"], l2_regularization=1.0,
-                                         categorical_features="from_dtype", random_state=0)
+                                         categorical_features="from_dtype", random_state=0, loss=cfg.get("loss", "squared_error"))
 
 
 def conformal(abs_err, level):
@@ -115,7 +122,10 @@ def split_ids(cards):
 
 def cfg_for(target):
     path = SELECT_START if target == "start" and os.path.exists(SELECT_START) else CHOICE
-    return {k: v for k, v in json.load(open(path))["selected"].items() if k in ("leaves", "min_leaf", "lr", "iters")}
+    cfg = {k: v for k, v in json.load(open(path))["selected"].items() if k in ("leaves", "min_leaf", "lr", "iters")}
+    if target in LOSS:
+        cfg["loss"] = LOSS[target]
+    return cfg
 
 
 def oof_price(Xc, rating, y, cfg, seeds=SEEDS):
@@ -238,7 +248,7 @@ def cmd_train(_):
             m = b["price"][t][w]
             print(f"{TARGETS[t]:8s} {w:5s} cfg {b['cfg'][t]}: CV MAE(log) {m['cv_mae_log']:.3f}; nested coverage at 80% {m['nested_cover_at_80']:.0%} -> "
                   f"level {m['level']} gives {m['nested_cover']:.0%}; half-widths {[round(x, 2) for x in m['q80']]}")
-    b["drop"] = fit_drop(R.loc[tr], np.log(cards.loc[tr, "start"].values), np.log(cards.loc[tr, "last14"].values / cards.loc[tr, "start"].values), b["cfg"]["last14"])
+    b["drop"] = fit_drop(R.loc[tr], np.log(cards.loc[tr, "start"].values), np.log(cards.loc[tr, "last14"].values / cards.loc[tr, "start"].values), {k: v for k, v in b["cfg"]["last14"].items() if k != "loss"})
     print(f"rise/drop CV MAE(log) {b['drop']['cv_mae_log']:.3f}, range half-width {b['drop']['q80']:.2f}")
     os.makedirs(os.path.dirname(MODEL), exist_ok=True)
     joblib.dump(b, MODEL)
@@ -290,7 +300,7 @@ def cmd_test(_):
         print(f"{which:5s} rise/drop: MAE(log) {r['mae_log']} vs constant {r['mae_log_constant']}; AUC fell>20% {r['auc_fell20']}, rose>20% {r['auc_rose20']}; "
               f"direction right {r['direction_acc']}%" + (f"; range covers {r['range_coverage']}%" if "range_coverage" in r else ""))
     with open(LOG, "a") as f:
-        f.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "what": "portable v3 test (final)", "results": res}) + "\n")
+        f.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "what": "portable v4 test (settled model fits absolute error)", "results": res}) + "\n")
     looks = sum(1 for _ in open(LOG))
     json.dump({"tested_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "cfg": b["cfg"], "n_train": b["n_train"],
                "levels": {t: {w: b["price"][t][w]["level"] for w in ("roles", "stats")} for t in TARGETS}, "results": res, "test_looks": looks}, open(TEST_OUT, "w"))
@@ -332,6 +342,151 @@ def cmd_card(a):
         print(f"  rise/drop from launch: predicted {r['drop_pred_pct']:+.0f}% (range {r['drop_low_pct']:+.0f}% to {r['drop_high_pct']:+.0f}%)   actual {r['drop_actual_pct']:+.0f}%")
 
 
+def value_table():
+    """Under/overvalued table on the settled price. Every card is scored by a model that never saw it: train cards by
+    5-fold CV inside the train cards (frozen settings, seeds averaged), test cards by the frozen model. A gap counts
+    only when the real price is outside the card's 80% range."""
+    cards, _S, R = frames()
+    b = joblib.load(MODEL)
+    tr, te = split_ids(cards)
+    m = b["price"]["last14"]["roles"]
+    Xc = cast(R.loc[tr], m["cols"], m["cats"])
+    pred = pd.Series(np.nan, index=cards.index)
+    pred[tr] = oof_price(Xc, cards.loc[tr, "rating"].values, np.log(cards.loc[tr, "last14"].values), b["cfg"]["last14"]).mean(0)
+    pred[te] = predict_price(m, R.loc[te], cards.loc[te, "rating"].values)[0]
+    pred = np.maximum(pred, np.log(FLOOR))
+    band = np.digitize(pred.values, EDGES)
+    q = np.array(m["q80"])[band]
+    out = cards[["name", "rating", "pos", "pac", "wf", "best_role", "role1_rank"]].rename(columns={"role1_rank": "role_rank"})
+    out["split"] = ["test" if i in set(te) else "train" for i in out.index]
+    out["settled_actual"], out["stats_price"] = cards["last14"], np.exp(pred)
+    out["range_low"], out["range_high"] = np.maximum(np.exp(pred - q), FLOOR), np.exp(pred + q)
+    out["gap_pct"] = (out["settled_actual"] / out["stats_price"] - 1) * 100
+    out["confidence"] = np.where(band == 2, "low", np.where(band == 1, "medium", "high"))
+    at_floor = out["settled_actual"] <= FLOOR * 1.1
+    out["verdict"] = np.select([out["settled_actual"] < out["range_low"], out["settled_actual"] > out["range_high"]], ["undervalued", "overvalued"], "fair")
+    out.loc[at_floor & (out["verdict"] == "undervalued"), "verdict"] = "fair"  # cannot trade below the floor
+    return out.sort_values("gap_pct")
+
+
+def cached_value():
+    """value_table(), reused from VALUE_OUT while it is newer than the model file."""
+    if os.path.exists(VALUE_OUT) and os.path.getmtime(VALUE_OUT) > os.path.getmtime(MODEL):
+        return pd.read_csv(VALUE_OUT, index_col=0, dtype={"fb_id": str}).rename(index=str)
+    out = value_table()
+    out.round(1).to_csv(VALUE_OUT)
+    return out
+
+
+def cmd_value(a):
+    out = value_table()
+    path = a.out or VALUE_OUT
+    out.round(1).to_csv(path)
+    cols = ["name", "rating", "pos", "pac", "wf", "role_rank", "settled_actual", "stats_price", "gap_pct", "confidence", "split"]
+    for v, asc in (("undervalued", True), ("overvalued", False)):
+        sel = out[out["verdict"] == v].sort_values("gap_pct", ascending=asc)
+        print(f"\n{v}: {len(sel)} cards ({(sel.confidence == 'low').sum()} low confidence); top {a.top}:")
+        print(sel.head(a.top)[cols].round(0).to_string())
+    print(f"\n{len(out)} cards; verdicts {out['verdict'].value_counts().to_dict()}; median out-of-fold error {np.median(np.abs(out.settled_actual / out.stats_price - 1)) * 100:.1f}% -> {path}")
+
+
+PS_COLS = ["n_playstyles", "n_plus"] + [f"ps_{p}" for p in (
+    "acrobatic", "aerial_fortress", "anticipate", "block", "bruiser", "chip_shot", "cross_claimer", "dead_ball", "deflector",
+    "enforcer", "far_reach", "far_throw", "finesse_shot", "first_touch", "footwork", "gamechanger", "incisive_pass", "intercept",
+    "inventive", "jockey", "long_ball_pass", "long_throw", "low_driven_shot", "pinged_pass", "power_shot", "precision_header",
+    "press_proven", "quick_step", "rapid", "relentless", "rush_out", "slide_tackle", "technical", "tiki_taka", "trickster", "whipped_pass")]
+GROUPS = {
+    "pace and burst": ["pace", "movement_acceleration", "movement_sprint_speed", "movement_agility", "movement_balance"],
+    "weak foot and skill moves": ["weak_foot", "skill_moves", "sm_wf_55", "sm_wf_44"],
+    "best-role rating and rank": ["fbr", "fbr_gap", "lrank_best", "lrank_min", "top10_roles", "top50_roles", "role_plus"],
+    "shooting": ["shooting", "attacking_finishing", "attacking_volleys", "power_shot_power", "power_long_shots", "mentality_positioning",
+                 "mentality_penalties"],
+    "dribbling and passing": ["dribbling", "passing", "skill_dribbling", "skill_ball_control", "skill_curve", "skill_fk_accuracy", "skill_long_passing",
+                              "attacking_short_passing", "attacking_crossing", "mentality_vision", "mentality_composure", "movement_reactions"],
+    "defending and physical": ["defending", "physicality", "defending_awareness", "defending_standing_tackle", "defending_sliding_tackle",
+                               "mentality_interceptions", "mentality_aggression", "power_strength", "power_jumping", "power_stamina",
+                               "attacking_heading_accuracy"],
+    "playstyles": [c for c in PS_COLS],
+}
+KEY_STATS = [("pace", "pace"), ("acceleration", "movement_acceleration"), ("agility", "movement_agility"), ("weak foot", "weak_foot"),
+             ("skill moves", "skill_moves"), ("best-role rating", "fbr"), ("best rank at any role", "lrank_best")]
+
+
+def peers(R, cards, fb_id, train_ids):
+    """Train cards like this one for comparison: same rating, both goalkeepers or both outfield (widened to +-1 rating if under 8)."""
+    tr = R.loc[train_ids]
+    gk = tr["pos_family"].astype(str) == "GK"
+    same = gk == (str(R.loc[fb_id, "pos_family"]) == "GK")
+    r = cards.loc[fb_id, "rating"]
+    for w in (0, 1, 2):
+        p = tr[same & (cards.loc[train_ids, "rating"].sub(r).abs() <= w).values]
+        if len(p) >= 8:
+            return p, w
+    return p, w
+
+
+def drivers(b, R, cards, fb_id):
+    """Change in this card's predicted settled price when one stat group is set to the median of its peers (frozen model)."""
+    m = b["price"]["last14"]["roles"]
+    P, w = peers(R, cards, fb_id, b["train_ids"])
+    x = R.loc[[fb_id]]
+    rating = [cards.loc[fb_id, "rating"]]
+    base = predict_price(m, x, rating)[0][0]
+    res = []
+    for g, cols in GROUPS.items():
+        x2 = x.copy()
+        for c in cols:
+            if c in x2:
+                x2[c] = P[c].median()
+        res.append((g, (np.exp(base - predict_price(m, x2, rating)[0][0]) - 1) * 100))
+    x2 = x.copy()
+    for c in sum(GROUPS.values(), []):
+        if c in x2:
+            x2[c] = P[c].median()
+    typical = float(np.exp(predict_price(m, x2, rating)[0][0]))
+    return sorted(res, key=lambda t: -abs(t[1])), P, w, typical
+
+
+def cmd_report(a):
+    """One card: launch, settled and rise/drop predictions, value verdict, and what moves its price."""
+    out = all_cards()
+    hit = out[out["name"].str.contains(a.name or "", case=False, na=False)]
+    if hit.empty:
+        print("no card matches", a.name); return
+    if len(hit) > 5:
+        print(f"{len(hit)} cards match; be more specific:", ", ".join(hit["name"].head(10))); return
+    cards, _S, R = frames()
+    b = joblib.load(MODEL)
+    val = cached_value()
+    pl = load_players().assign(player_id=lambda d: d.player_id.astype(str)).drop_duplicates("player_id").set_index("player_id")["playstyles"]
+    for i, r in hit.iterrows():
+        v = val.loc[str(i)]
+        split = "TEST card (model never trained on it)" if r["split"] == "test" else "train card (model has seen its prices)"
+        print(f"\n=== {r['name']}  {r['rating']} {r['pos']}  [{split}] ===")
+        print(f"Pace {r['pac']}, shooting {r['sho']}, passing {r['pas']}, dribbling {r['dri']}, defending {r['def']}, physical {r['phy']}; "
+              f"skill moves {r['sm']}, weak foot {r['wf']}; best role {r['best_role']} (rank {'-' if pd.isna(r['role_rank']) else int(r['role_rank'])})")
+        ps = str(pl.get(str(cards.loc[i, "player_id"]), "") or "").strip()
+        print(f"PlayStyles: {ps or 'none'}")
+        print("\nPrices (PC coins)")
+        for name, label in (("launch", "Launch (first 3 days)"), ("settled", "Settled (last 14 days)")):
+            shown = f"{r[name + '_shown']:,.0f} ({r[name + '_shown_low']:,.0f} to {r[name + '_shown_high']:,.0f})"
+            src = "observed Futbin range, model too far off" if r[name + "_source"] == "observed" else f"model, {r[name + '_confidence']} confidence"
+            print(f"  {label:24s} {shown:38s} [{src}]   actual {r[name + '_actual']:,.0f}")
+            if r[name + "_source"] == "observed":
+                print(f"  {'':24s} model said {r[name + '_pred']:,.0f} ({r[name + '_low']:,.0f} to {r[name + '_high']:,.0f})")
+        print(f"  {'Rise/drop from launch':24s} predicted {r['drop_pred_pct']:+.0f}% ({r['drop_low_pct']:+.0f}% to {r['drop_high_pct']:+.0f}%)   actual {r['drop_actual_pct']:+.0f}%")
+        print("\nValue (settled price vs a model that never saw this card)")
+        print(f"  stats price {v['stats_price']:,.0f} (80% range {v['range_low']:,.0f} to {v['range_high']:,.0f}), real {v['settled_actual']:,.0f}, "
+              f"gap {v['gap_pct']:+.0f}% -> {str(v['verdict']).upper()}" + (" (low confidence)" if v["confidence"] == "low" else ""))
+        drv, P, w, typical = drivers(b, R, cards, i)
+        peer = f"{len(P)} train cards rated {r['rating']}" + (f" +-{w}" if w else "") + (" (goalkeepers)" if str(R.loc[i, 'pos_family']) == "GK" else " (outfield)")
+        print(f"\nWhat moves its price (vs {peer}; typical such card about {typical:,.0f})")
+        for g, d in drv:
+            if abs(d) >= 1:
+                print(f"  {g:28s} {d:+6.0f}%  " + ("above" if d > 0 else "below") + " what a typical peer's would give")
+        print("  " + ", ".join(f"{lab} {R.loc[i, c]:.0f} (peers {P[c].median():.0f})" for lab, c in KEY_STATS if pd.notna(R.loc[i, c])))
+
+
 def cmd_predict(a):
     b = joblib.load(MODEL)
     pl = load_players(a.players)
@@ -354,9 +509,9 @@ def cmd_predict(a):
 if __name__ == "__main__":
     warnings.filterwarnings("ignore")
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["select-launch", "train", "test", "card", "export", "predict"])
+    p.add_argument("cmd", choices=["select-launch", "train", "test", "card", "export", "predict", "value", "report"])
     p.add_argument("name", nargs="?")
     p.add_argument("--players", default="data/kaggle/players.csv"); p.add_argument("--out")
-    p.add_argument("--min-rating", type=int, default=82)
+    p.add_argument("--min-rating", type=int, default=82); p.add_argument("--top", type=int, default=15)
     a = p.parse_args()
-    {"select-launch": cmd_select_launch, "train": cmd_train, "test": cmd_test, "card": cmd_card, "export": cmd_export, "predict": cmd_predict}[a.cmd](a)
+    {"select-launch": cmd_select_launch, "train": cmd_train, "test": cmd_test, "card": cmd_card, "export": cmd_export, "predict": cmd_predict, "value": cmd_value, "report": cmd_report}[a.cmd](a)
