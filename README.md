@@ -82,6 +82,42 @@ Scored on 86 test cards locked away before any modelling choice (stats + Futbin 
 
 Limits: one game, one platform (PC), 55 days of prices, base gold cards rated 82 to 91.
 
+## What drives price
+
+- **Two regimes.** Most cards follow a rating ladder set by squad-building demand: outfield cards with pace under 85
+  have medians of roughly 1.2K at 84, 5.6K at 86, 12K at 88 and 62K at 90. Fast cards rated 88+ break away: pace 90+
+  cards sell for 8x the ladder at 88 and over 30x at 90.
+- **Pace, then burst.** Within a rating, pace is the strongest single stat (Spearman 0.56 with rating-adjusted log
+  price). Acceleration and agility matter more than the pace number itself. Among fast cards, weak foot separates them
+  most.
+- **Best-role rank.** Futbin's best-role rating and rank capture most of this in one number. Cards ranked in the top 25
+  at their best role sell at 2x to 5x their rating's median. Below that rank there is no premium.
+- **What adds nothing on its own:** body type, acceleration type, playstyles (including PlayStyle+) and community
+  chemistry styles.
+
+## How it works
+
+1. **Data.** Attributes come from the Kaggle dataset (base cards, no prices). Daily PC prices for every base gold card
+   rated 82+ (446 cards, 16 September to 9 November 2026) and role ratings come from public Futbin player pages. A
+   price of 0 means no listing and is treated as missing.
+2. **Join.** `price_join.py` links a price row to a Kaggle player only if it is the exact base ("Normal") version and
+   the rating, six face stats, skill moves and weak foot all agree. A promo can never match a base card. 445 of 446 cards
+   link; 428 have both a launch and a settled price.
+3. **Locked split.** `holdout.py` splits the cards once (342 train, 86 test, stratified by price band), saves the split
+   and refuses to redraw it. Settings are chosen by cross-validation inside the train cards only.
+4. **Model.** Each card's log price is predicted relative to a monotonic rating ladder (isotonic regression of median
+   log price per rating). scikit-learn's `HistGradientBoostingRegressor` learns the rest from stats and role features.
+   The settled model fits absolute error, which targets the median price.
+5. **Ranges.** 80% ranges come from held-out errors inside the train cards, per predicted-price band (split conformal).
+   A nested cross-validation inside train checks that they hold about 80% of unseen cards. Nothing is predicted below
+   650 coins, the market floor.
+6. **Value list.** Every card is compared with a price from a model that never saw it (5-fold inside train for train
+   cards, the frozen model for test cards). A card is called under- or overvalued only when its real price falls
+   outside its 80% range.
+7. **Earlier stage.** Before the final dataset, the project used 14 days of hourly prices for 258 cards. `train.py`,
+   `price_dataset.py` and `direction.py` come from that stage. The up/down model had an edge only one day ahead (AUC
+   0.75, 66% accuracy against 54% for the majority class), none at 3 or 7 days.
+
 ## Configuration
 
 There are no environment variables or config files. Behaviour is set by command-line arguments.
@@ -140,6 +176,27 @@ settled-price settings on the train cards only, and runs a logged test.
 ```
 
 `data/` is gitignored. It holds the Kaggle file, the price pull, the locked split and the trained models.
+
+## What I learned
+
+- **Lock the test set first.** Early on I tuned settings with cross-validation over all cards. A setting that looked
+  2 points better turned out to be noise once scored on cards locked away beforehand. With one small dataset, every
+  look at the test set has to be counted.
+- **Stats price most of the market well.** The settled price is predictable from stats to about 4% for cards under 3K
+  and about 9% for cards between 3K and 20K.
+  Above 20K, price depends on how a card plays in game and on how few cards share its profile. With about 30 such cards,
+  no setting fixed that; the honest answer is a wide range and a low-confidence flag.
+- **One derived number beats many raw ones.** Futbin's best-role rating and rank did more than any hand-built pace,
+  burst or playstyle feature, because it already folds pace, finishing and dribbling into "how elite is this card at
+  its best role".
+- **Tempting inputs can leak.** Futbin popularity cut the error sharply, but it is partly caused by price, so it never
+  became a model input.
+- **Match the loss to the metric.** Fitting absolute error, the same median the results report, was the only change
+  that beat the tuned model on held-out cards.
+- **More of the same data would not help.** The learning curve was flat from about 170 training cards. Better
+  accuracy on expensive cards needs different information, not more cards like these.
+- **Launch is noise around a predictable destination.** Launch prices are hard to predict (about 25% error), but how far
+  a card falls or rises afterwards is mostly how far its launch price sat from its stats-implied settled price.
 
 ## Contributing
 
